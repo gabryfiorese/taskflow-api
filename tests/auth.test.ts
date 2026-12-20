@@ -103,7 +103,13 @@ describe("Auth API", () => {
     expect(res.body.user.name).toBe("Updated Name");
   });
 
-  it("rotates refresh tokens and rejects reuse", async () => {
+  it("rotates refresh tokens and revokes all sessions on reuse", async () => {
+    const secondLogin = await request(app).post("/api/auth/login").send({
+      email: "auth-test@example.com",
+      password: "Password123!",
+    });
+    const otherSessionRefresh = secondLogin.body.refreshToken;
+
     const refreshed = await request(app)
       .post("/api/auth/refresh")
       .send({ refreshToken });
@@ -112,12 +118,23 @@ describe("Auth API", () => {
     expect(refreshed.body.accessToken).toBeDefined();
     expect(refreshed.body.refreshToken).not.toBe(refreshToken);
 
+    // Riuso del vecchio token già revocato: deve revocare TUTTE le sessioni dell'utente
     const reused = await request(app)
       .post("/api/auth/refresh")
       .send({ refreshToken });
     expect(reused.status).toBe(401);
 
-    refreshToken = refreshed.body.refreshToken;
+    const otherCheck = await request(app)
+      .post("/api/auth/refresh")
+      .send({ refreshToken: otherSessionRefresh });
+    expect(otherCheck.status).toBe(401);
+
+    // Nuovi token via login per il test successivo
+    const fresh = await request(app).post("/api/auth/login").send({
+      email: "auth-test@example.com",
+      password: "Password123!",
+    });
+    refreshToken = fresh.body.refreshToken;
   });
 
   it("revokes refresh token on logout", async () => {

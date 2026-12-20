@@ -5,6 +5,7 @@ import { prisma } from "../lib/prisma";
 import { logger } from "../lib/logger";
 import { env } from "../config/env";
 import { AppError } from "../middleware/errorHandler";
+import { safeUnlink } from "../middleware/upload";
 
 const SALT_ROUNDS = 10;
 
@@ -110,7 +111,25 @@ export async function refreshSession(rawRefreshToken: string) {
     },
   });
 
-  if (!stored || stored.revokedAt || stored.expiresAt <= new Date()) {
+  if (!stored) {
+    throw new AppError(401, "Invalid or expired refresh token");
+  }
+
+  // Token reuse detection: se un refresh token già revocato viene riusato,
+  // revoca tutte le sessioni attive dell'utente per sicurezza.
+  if (stored.revokedAt) {
+    await prisma.refreshToken.updateMany({
+      where: { userId: stored.userId, revokedAt: null },
+      data: { revokedAt: new Date() },
+    });
+    logger.warn(
+      { userId: stored.userId },
+      "Rilevato riuso di refresh token revocato: tutte le sessioni sono state revocate"
+    );
+    throw new AppError(401, "Invalid or expired refresh token");
+  }
+
+  if (stored.expiresAt <= new Date()) {
     throw new AppError(401, "Invalid or expired refresh token");
   }
 
@@ -193,5 +212,14 @@ export async function changePassword(
 }
 
 export async function deleteAccount(userId: string) {
+  const tasksWithFiles = await prisma.task.findMany({
+    where: { userId, attachmentPath: { not: null } },
+    select: { attachmentPath: true },
+  });
+
   await prisma.user.delete({ where: { id: userId } });
+
+  for (const task of tasksWithFiles) {
+    safeUnlink(task.attachmentPath);
+  }
 }

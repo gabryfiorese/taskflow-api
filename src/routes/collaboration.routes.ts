@@ -6,6 +6,7 @@ import { authenticate } from "../middleware/auth.middleware";
 import { validate } from "../middleware/validate";
 import {
   shareTaskSchema,
+  updateShareRoleSchema,
   addCommentSchema,
 } from "../schemas/collaboration.schema";
 
@@ -162,6 +163,83 @@ router.get(
       });
 
       res.json(shares);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+/**
+ * @swagger
+ * /api/tasks/{taskId}/share/{userId}:
+ *   patch:
+ *     summary: Aggiorna il ruolo di un collaboratore (VIEWER / EDITOR)
+ *     tags: [Collaboration]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: taskId
+ *         required: true
+ *         schema:
+ *           type: string
+ *       - in: path
+ *         name: userId
+ *         required: true
+ *         schema:
+ *           type: string
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [role]
+ *             properties:
+ *               role:
+ *                 type: string
+ *                 enum: [VIEWER, EDITOR]
+ *     responses:
+ *       200:
+ *         description: Ruolo aggiornato
+ *       404:
+ *         description: Task o condivisione non trovati
+ */
+router.patch(
+  "/:taskId/share/:userId",
+  validate(updateShareRoleSchema),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const taskId = req.params.taskId as string;
+      const userId = req.params.userId as string;
+      const { role } = req.body;
+      const currentUserId = req.user!.userId;
+
+      const task = await prisma.task.findUnique({
+        where: { id: taskId, userId: currentUserId },
+        select: { id: true },
+      });
+
+      if (!task) {
+        return res
+          .status(404)
+          .json({ error: "Task non trovato o non hai i permessi" });
+      }
+
+      const updated = await prisma.sharedTask.update({
+        where: { taskId_userId: { taskId, userId } },
+        data: { role },
+        include: {
+          user: { select: { id: true, name: true, email: true } },
+        },
+      });
+
+      logger.info(
+        { taskId, sharedWith: userId, role, by: currentUserId },
+        "Ruolo condivisione aggiornato"
+      );
+
+      res.json(updated);
     } catch (err) {
       next(err);
     }

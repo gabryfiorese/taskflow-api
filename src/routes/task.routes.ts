@@ -1,66 +1,30 @@
 import express, { Request, Response, NextFunction } from "express";
-import fs from "fs";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "../lib/prisma";
 import { logger } from "../lib/logger";
 import { authenticate } from "../middleware/auth.middleware";
 import { validate, validateQuery } from "../middleware/validate";
-import {
-  upload,
-  hasValidFileSignature,
-  safeUnlink,
-  resolveUploadPath,
-} from "../middleware/upload";
+import { safeUnlink } from "../middleware/upload";
 import {
   createTaskSchema,
   updateTaskSchema,
-  createSubtaskSchema,
   listTasksQuerySchema,
   bulkTaskIdsSchema,
-  recurrenceRuleSchema,
   type ListTasksQuery,
 } from "../schemas/task.schema";
+import {
+  PRIORITY_RANK,
+  collectSubtreeAttachmentPaths,
+  findAccessibleTask,
+  serializeTask,
+  taskInclude,
+} from "../services/task.service";
+import attachmentRoutes from "./attachment.routes";
+import subtaskRoutes from "./subtask.routes";
+import recurrenceRoutes from "./recurrence.routes";
 
 const router = express.Router();
 router.use(authenticate);
-
-const taskInclude = {
-  tags: true,
-  project: { select: { id: true, name: true, color: true } },
-} satisfies Prisma.TaskInclude;
-
-/**
- * Helper: verifica che un utente sia proprietario oppure collaboratore (con eventuale ruolo minimo EDITOR).
- */
-async function findAccessibleTask(
-  taskId: string,
-  userId: string,
-  requireEditor = false
-) {
-  const accessConditions: Prisma.TaskWhereInput[] = [{ userId }];
-  if (requireEditor) {
-    accessConditions.push({
-      sharedWith: { some: { userId, role: "EDITOR" } },
-    });
-  } else {
-    accessConditions.push({
-      sharedWith: { some: { userId } },
-    });
-  }
-
-  return prisma.task.findFirst({
-    where: {
-      id: taskId,
-      OR: accessConditions,
-    },
-    include: {
-      sharedWith: {
-        where: { userId },
-        select: { role: true },
-      },
-    },
-  });
-}
 
 /**
  * @swagger
@@ -69,55 +33,30 @@ async function findAccessibleTask(
  *     Task:
  *       type: object
  *       properties:
- *         id:
- *           type: string
- *         title:
- *           type: string
- *         description:
- *           type: string
- *           nullable: true
- *         completed:
- *           type: boolean
- *         priority:
- *           type: string
- *           enum: [LOW, MEDIUM, HIGH]
- *         dueDate:
- *           type: string
- *           format: date-time
- *           nullable: true
- *         userId:
- *           type: string
- *         projectId:
- *           type: string
- *           nullable: true
- *         attachmentPath:
- *           type: string
- *           nullable: true
- *         isRecurring:
- *           type: boolean
- *         parentTaskId:
- *           type: string
- *           nullable: true
+ *         id: { type: string }
+ *         title: { type: string }
+ *         description: { type: string, nullable: true }
+ *         completed: { type: boolean }
+ *         priority: { type: string, enum: [LOW, MEDIUM, HIGH] }
+ *         dueDate: { type: string, format: date-time, nullable: true }
+ *         userId: { type: string }
+ *         projectId: { type: string, nullable: true }
+ *         hasAttachment: { type: boolean }
+ *         attachmentUrl: { type: string, nullable: true }
+ *         isRecurring: { type: boolean }
+ *         parentTaskId: { type: string, nullable: true }
  *         tags:
  *           type: array
  *           items:
  *             $ref: '#/components/schemas/Tag'
- *         createdAt:
- *           type: string
- *           format: date-time
- *         updatedAt:
- *           type: string
- *           format: date-time
+ *         createdAt: { type: string, format: date-time }
+ *         updatedAt: { type: string, format: date-time }
  *     Tag:
  *       type: object
  *       properties:
- *         id:
- *           type: string
- *         name:
- *           type: string
- *         color:
- *           type: string
- *           nullable: true
+ *         id: { type: string }
+ *         name: { type: string }
+ *         color: { type: string, nullable: true }
  */
 
 /**
@@ -194,9 +133,7 @@ router.get(
 
       const andConditions: Prisma.TaskWhereInput[] = [
         includeShared
-          ? {
-              OR: [{ userId }, { sharedWith: { some: { userId } } }],
-            }
+          ? { OR: [{ userId }, { sharedWith: { some: { userId } } }] }
           : { userId },
       ];
 
@@ -214,8 +151,8 @@ router.get(
         });
       }
 
-      // SQLite `LIKE` (usato da `contains`) è già case-insensitive per caratteri ASCII
-      // e NON supporta `mode: "insensitive"` in Prisma.
+      // SQLite `LIKE` (usato da `contains`) è già case-insensitive per ASCII
+      // e non supporta `mode: "insensitive"` in Prisma.
       if (search) {
         andConditions.push({
           OR: [
@@ -226,21 +163,55 @@ router.get(
       }
 
       const where: Prisma.TaskWhereInput = { AND: andConditions };
-      const orderBy: Prisma.TaskOrderByWithRelationInput = { [sortBy]: order };
 
-      const [tasks, total] = await Promise.all([
-        prisma.task.findMany({
+      let tasks;
+      let total: number;
+
+      if (sortBy === "priority") {
+        // Su SQLite gli enum sono stringhe: ordiniamo per gravità reale (HIGH > MEDIUM > LOW)
+        const candidates = await prisma.task.findMany({
           where,
-          skip,
-          take: limit,
-          include: taskInclude,
-          orderBy,
-        }),
-        prisma.task.count({ where }),
-      ]);
+          select: { id: true, priority: true, createdAt: true },
+        });
+        total = candidates.length;
+
+        const direction = order === "asc" ? 1 : -1;
+        candidates.sort((a, b) => {
+          const rankDiff =
+            (PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]) * direction;
+          if (rankDiff !== 0) return rankDiff;
+          return b.createdAt.getTime() - a.createdAt.getTime();
+        });
+
+        const pageIds = candidates.slice(skip, skip + limit).map((c) => c.id);
+        const pageRows = pageIds.length
+          ? await prisma.task.findMany({
+              where: { id: { in: pageIds } },
+              include: taskInclude,
+            })
+          : [];
+        const byId = new Map(pageRows.map((t) => [t.id, t]));
+        tasks = pageIds
+          .map((id) => byId.get(id))
+          .filter((t): t is NonNullable<typeof t> => t !== undefined);
+      } else {
+        const orderBy: Prisma.TaskOrderByWithRelationInput = {
+          [sortBy]: order,
+        };
+        [tasks, total] = await Promise.all([
+          prisma.task.findMany({
+            where,
+            skip,
+            take: limit,
+            include: taskInclude,
+            orderBy,
+          }),
+          prisma.task.count({ where }),
+        ]);
+      }
 
       res.json({
-        data: tasks,
+        data: tasks.map(serializeTask),
         pagination: {
           total,
           page,
@@ -272,8 +243,7 @@ router.get(
  *             properties:
  *               taskIds:
  *                 type: array
- *                 items:
- *                   type: string
+ *                 items: { type: string }
  *     responses:
  *       200:
  *         description: Numero di task aggiornati
@@ -286,10 +256,7 @@ router.patch(
       const { taskIds } = req.body;
 
       const result = await prisma.task.updateMany({
-        where: {
-          id: { in: taskIds },
-          userId: req.user!.userId,
-        },
+        where: { id: { in: taskIds }, userId: req.user!.userId },
         data: { completed: true },
       });
 
@@ -304,7 +271,7 @@ router.patch(
  * @swagger
  * /api/tasks/bulk/delete:
  *   delete:
- *     summary: Elimina multipli task contemporaneamente
+ *     summary: Elimina multipli task contemporaneamente (inclusi file allegati dei subtask)
  *     tags: [Tasks]
  *     security:
  *       - bearerAuth: []
@@ -318,8 +285,7 @@ router.patch(
  *             properties:
  *               taskIds:
  *                 type: array
- *                 items:
- *                   type: string
+ *                 items: { type: string }
  *     responses:
  *       200:
  *         description: Numero di task eliminati
@@ -332,20 +298,20 @@ router.delete(
       const { taskIds } = req.body;
       const userId = req.user!.userId;
 
-      const tasksToDelete = await prisma.task.findMany({
+      const ownedTasks = await prisma.task.findMany({
         where: { id: { in: taskIds }, userId },
-        select: { id: true, attachmentPath: true },
+        select: { id: true },
       });
+      const ownedIds = ownedTasks.map((t) => t.id);
+
+      const attachmentPaths = await collectSubtreeAttachmentPaths(ownedIds);
 
       const result = await prisma.task.deleteMany({
-        where: {
-          id: { in: taskIds },
-          userId,
-        },
+        where: { id: { in: ownedIds }, userId },
       });
 
-      for (const task of tasksToDelete) {
-        safeUnlink(task.attachmentPath);
+      for (const filePath of attachmentPaths) {
+        safeUnlink(filePath);
       }
 
       res.json({ message: `${result.count} task eliminati` });
@@ -429,7 +395,7 @@ router.post(
       });
 
       logger.info({ taskId: task.id, userId }, "Task creato con successo");
-      res.status(201).json(task);
+      res.status(201).json(serializeTask(task));
     } catch (err) {
       next(err);
     }
@@ -476,7 +442,7 @@ router.get("/:id", async (req: Request, res: Response, next: NextFunction) => {
       return res.status(404).json({ error: "Task not found" });
     }
 
-    res.json(task);
+    res.json(serializeTask(task));
   } catch (err) {
     next(err);
   }
@@ -585,7 +551,7 @@ router.patch(
       });
 
       logger.info({ taskId: id, userId }, "Task aggiornato con successo");
-      res.json(updated);
+      res.json(serializeTask(updated));
     } catch (err) {
       next(err);
     }
@@ -596,7 +562,7 @@ router.patch(
  * @swagger
  * /api/tasks/{id}:
  *   delete:
- *     summary: Elimina un task
+ *     summary: Elimina un task (inclusi file allegati dei subtask)
  *     tags: [Tasks]
  *     security:
  *       - bearerAuth: []
@@ -620,15 +586,20 @@ router.delete(
 
       const existing = await prisma.task.findFirst({
         where: { id, userId },
-        select: { id: true, attachmentPath: true },
+        select: { id: true },
       });
 
       if (!existing) {
         return res.status(404).json({ error: "Task not found" });
       }
 
+      const attachmentPaths = await collectSubtreeAttachmentPaths([id]);
+
       await prisma.task.delete({ where: { id } });
-      safeUnlink(existing.attachmentPath);
+
+      for (const filePath of attachmentPaths) {
+        safeUnlink(filePath);
+      }
 
       res.status(204).end();
     } catch (err) {
@@ -637,412 +608,9 @@ router.delete(
   }
 );
 
-/**
- * @swagger
- * /api/tasks/{id}/attachment:
- *   patch:
- *     summary: Allega un file a un task esistente
- *     tags: [Tasks]
- *     security:
- *       - bearerAuth: []
- *     parameters:
- *       - in: path
- *         name: id
- *         required: true
- *         schema: { type: string }
- *     requestBody:
- *       required: true
- *       content:
- *         multipart/form-data:
- *           schema:
- *             type: object
- *             properties:
- *               file:
- *                 type: string
- *                 format: binary
- *     responses:
- *       200:
- *         description: Allegato caricato
- *       400:
- *         description: File non valido
- *       404:
- *         description: Task non trovato
- *       413:
- *         description: File troppo grande (max 5MB)
- */
-router.patch(
-  "/:id/attachment",
-  upload.single("file"),
-  async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const id = req.params.id as string;
-      const file = req.file;
-
-      if (!file) {
-        return res.status(400).json({ error: "Nessun file ricevuto" });
-      }
-
-      if (!hasValidFileSignature(file.path, file.mimetype)) {
-        safeUnlink(file.path);
-        return res
-          .status(400)
-          .json({ error: "Il contenuto del file non corrisponde al tipo dichiarato" });
-      }
-
-      const task = await findAccessibleTask(id, req.user!.userId, true);
-      if (!task) {
-        safeUnlink(file.path);
-        return res
-          .status(404)
-          .json({ error: "Task non trovato o permessi insufficienti" });
-      }
-
-      const previousAttachment = task.attachmentPath;
-
-      const updated = await prisma.task.update({
-        where: { id },
-        data: { attachmentPath: file.path },
-        include: taskInclude,
-      });
-
-      if (previousAttachment && previousAttachment !== file.path) {
-        safeUnlink(previousAttachment);
-      }
-
-      logger.info(
-        {
-          taskId: id,
-          fileName: file.originalname,
-          userId: req.user!.userId,
-        },
-        "Allegato caricato"
-      );
-
-      res.json({ message: "Allegato caricato", task: updated });
-    } catch (err) {
-      safeUnlink(req.file?.path);
-      next(err);
-    }
-  }
-);
-
-/**
- * @swagger
- * /api/tasks/{id}/attachment:
- *   get:
- *     summary: Scarica l'allegato di un task (protetto da auth e ownership)
- *     tags: [Tasks]
- *     security:
- *       - bearerAuth: []
- *     parameters:
- *       - in: path
- *         name: id
- *         required: true
- *         schema: { type: string }
- *     responses:
- *       200:
- *         description: File allegato
- *       404:
- *         description: Task o allegato non trovato
- */
-router.get(
-  "/:id/attachment",
-  async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const id = req.params.id as string;
-      const task = await findAccessibleTask(id, req.user!.userId, false);
-
-      if (!task || !task.attachmentPath) {
-        return res.status(404).json({ error: "Allegato non trovato" });
-      }
-
-      const resolvedPath = resolveUploadPath(task.attachmentPath);
-      if (!resolvedPath || !fs.existsSync(resolvedPath)) {
-        return res.status(404).json({ error: "File allegato non disponibile" });
-      }
-
-      res.sendFile(resolvedPath);
-    } catch (err) {
-      next(err);
-    }
-  }
-);
-
-/**
- * @swagger
- * /api/tasks/{id}/attachment:
- *   delete:
- *     summary: Rimuove l'allegato di un task
- *     tags: [Tasks]
- *     security:
- *       - bearerAuth: []
- *     parameters:
- *       - in: path
- *         name: id
- *         required: true
- *         schema: { type: string }
- *     responses:
- *       204:
- *         description: Allegato rimosso
- *       404:
- *         description: Task o allegato non trovato
- */
-router.delete(
-  "/:id/attachment",
-  async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const id = req.params.id as string;
-      const task = await findAccessibleTask(id, req.user!.userId, true);
-
-      if (!task || !task.attachmentPath) {
-        return res.status(404).json({ error: "Allegato non trovato" });
-      }
-
-      await prisma.task.update({
-        where: { id },
-        data: { attachmentPath: null },
-      });
-
-      safeUnlink(task.attachmentPath);
-      res.status(204).end();
-    } catch (err) {
-      next(err);
-    }
-  }
-);
-
-// ==========================================
-// SUB-TASKS
-// ==========================================
-
-/**
- * @swagger
- * /api/tasks/{taskId}/subtasks:
- *   get:
- *     summary: Lista tutti i subtask di un task
- *     tags: [Tasks]
- *     security:
- *       - bearerAuth: []
- *     parameters:
- *       - in: path
- *         name: taskId
- *         required: true
- *         schema: { type: string }
- *     responses:
- *       200:
- *         description: Array di subtask
- */
-router.get(
-  "/:taskId/subtasks",
-  async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const taskId = req.params.taskId as string;
-      const parentTask = await findAccessibleTask(taskId, req.user!.userId, false);
-      if (!parentTask) {
-        return res
-          .status(404)
-          .json({ error: "Task padre non trovato o non hai accesso" });
-      }
-
-      const subtasks = await prisma.task.findMany({
-        where: { parentTaskId: taskId },
-        orderBy: { createdAt: "asc" },
-      });
-
-      res.json(subtasks);
-    } catch (err) {
-      next(err);
-    }
-  }
-);
-
-/**
- * @swagger
- * /api/tasks/{taskId}/subtasks:
- *   post:
- *     summary: Crea un subtask (proprietario o collaboratore EDITOR)
- *     tags: [Tasks]
- *     security:
- *       - bearerAuth: []
- *     parameters:
- *       - in: path
- *         name: taskId
- *         required: true
- *         schema: { type: string }
- *     requestBody:
- *       required: true
- *       content:
- *         application/json:
- *           schema:
- *             type: object
- *             required: [title]
- *             properties:
- *               title: { type: string }
- *               description: { type: string }
- *               priority: { type: string, enum: [LOW, MEDIUM, HIGH] }
- *               dueDate: { type: string, format: date-time }
- *     responses:
- *       201:
- *         description: Subtask creato
- *       404:
- *         description: Task padre non trovato
- */
-router.post(
-  "/:taskId/subtasks",
-  validate(createSubtaskSchema),
-  async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const parentId = req.params.taskId as string;
-      const { title, description, priority, dueDate } = req.body;
-
-      const parentTask = await findAccessibleTask(
-        parentId,
-        req.user!.userId,
-        true
-      );
-      if (!parentTask) {
-        return res
-          .status(404)
-          .json({ error: "Task padre non trovato o permessi insufficienti" });
-      }
-
-      const subtask = await prisma.task.create({
-        data: {
-          title,
-          description,
-          priority,
-          dueDate: dueDate ? new Date(dueDate) : null,
-          userId: req.user!.userId,
-          parentTaskId: parentId,
-        },
-      });
-
-      res.status(201).json(subtask);
-    } catch (err) {
-      next(err);
-    }
-  }
-);
-
-// ==========================================
-// RICORRENZA
-// ==========================================
-
-/**
- * @swagger
- * /api/tasks/{taskId}/recurrence:
- *   post:
- *     summary: Imposta una regola di ricorrenza per un task
- *     tags: [Tasks]
- *     security:
- *       - bearerAuth: []
- *     parameters:
- *       - in: path
- *         name: taskId
- *         required: true
- *         schema: { type: string }
- *     requestBody:
- *       required: true
- *       content:
- *         application/json:
- *           schema:
- *             type: object
- *             required: [frequency]
- *             properties:
- *               frequency: { type: string, enum: [DAILY, WEEKLY, MONTHLY, YEARLY] }
- *               interval: { type: integer, minimum: 1, maximum: 365 }
- *               endDate: { type: string, format: date-time }
- *     responses:
- *       201:
- *         description: Regola di ricorrenza creata
- *       404:
- *         description: Task non trovato
- *       409:
- *         description: Regola di ricorrenza già esistente
- */
-router.post(
-  "/:taskId/recurrence",
-  validate(recurrenceRuleSchema),
-  async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const taskId = req.params.taskId as string;
-      const { frequency, interval, endDate } = req.body;
-
-      const task = await prisma.task.findUnique({
-        where: { id: taskId, userId: req.user!.userId },
-      });
-
-      if (!task) {
-        return res.status(404).json({ error: "Task non trovato" });
-      }
-
-      const [rule] = await prisma.$transaction([
-        prisma.recurrenceRule.create({
-          data: {
-            taskId,
-            frequency,
-            interval,
-            endDate: endDate ? new Date(endDate) : null,
-          },
-        }),
-        prisma.task.update({
-          where: { id: taskId },
-          data: { isRecurring: true },
-        }),
-      ]);
-
-      res.status(201).json(rule);
-    } catch (err) {
-      next(err);
-    }
-  }
-);
-
-/**
- * @swagger
- * /api/tasks/{taskId}/recurrence:
- *   delete:
- *     summary: Rimuove la regola di ricorrenza
- *     tags: [Tasks]
- *     security:
- *       - bearerAuth: []
- *     parameters:
- *       - in: path
- *         name: taskId
- *         required: true
- *         schema: { type: string }
- *     responses:
- *       204:
- *         description: Regola rimossa
- *       404:
- *         description: Regola non trovata
- */
-router.delete(
-  "/:taskId/recurrence",
-  async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const taskId = req.params.taskId as string;
-
-      const deleted = await prisma.recurrenceRule.deleteMany({
-        where: { taskId, task: { userId: req.user!.userId } },
-      });
-
-      if (deleted.count === 0) {
-        return res
-          .status(404)
-          .json({ error: "Regola di ricorrenza non trovata" });
-      }
-
-      await prisma.task.update({
-        where: { id: taskId },
-        data: { isRecurring: false },
-      });
-
-      res.status(204).end();
-    } catch (err) {
-      next(err);
-    }
-  }
-);
+// Sub-router dedicati per mantenere il modulo snello e leggibile
+router.use("/", attachmentRoutes);
+router.use("/", subtaskRoutes);
+router.use("/", recurrenceRoutes);
 
 export default router;
