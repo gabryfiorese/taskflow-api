@@ -1,9 +1,13 @@
+import fs from "fs";
+import http from "http";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import request from "supertest";
 import app from "../src/app";
 import { prisma } from "../src/lib/prisma";
+import { emitNotification } from "../src/lib/events";
 import { escapeCsvCell } from "../src/services/analytics.service";
 import { checkDueDateReminders } from "../src/services/reminder.service";
+import { processRecurringTasks } from "../src/services/recurrence.service";
 import { resetDatabase } from "./helpers";
 
 const TINY_PNG = Buffer.from(
@@ -49,6 +53,24 @@ describe("Projects, Tags, Collaboration, Attachments & Analytics", () => {
       .send({ name: "Alice Project", color: "#3498DB" });
     expect(projectRes.status).toBe(201);
     projectAId = projectRes.body.id;
+
+    // Project detail & empty PATCH validation
+    const projectDetail = await request(app)
+      .get(`/api/projects/${projectAId}`)
+      .set("Authorization", `Bearer ${tokenA}`);
+    expect(projectDetail.status).toBe(200);
+    expect(projectDetail.body.name).toBe("Alice Project");
+
+    const projectEmptyPatch = await request(app)
+      .patch(`/api/projects/${projectAId}`)
+      .set("Authorization", `Bearer ${tokenA}`)
+      .send({});
+    expect(projectEmptyPatch.status).toBe(400);
+
+    const projectCrossGet = await request(app)
+      .get(`/api/projects/${projectAId}`)
+      .set("Authorization", `Bearer ${tokenB}`);
+    expect(projectCrossGet.status).toBe(404);
 
     const tagRes = await request(app)
       .post("/api/tags")
@@ -201,14 +223,13 @@ describe("Projects, Tags, Collaboration, Attachments & Analytics", () => {
       .set("Authorization", `Bearer ${tokenB}`);
     expect(readAll.status).toBe(200);
 
-    // Upgrade Bob to EDITOR
-    await request(app)
-      .delete(`/api/tasks/${taskAId}/share/${userBId}`)
-      .set("Authorization", `Bearer ${tokenA}`);
-    await request(app)
-      .post(`/api/tasks/${taskAId}/share`)
+    // Upgrade Bob to EDITOR via PATCH (without deleting/recreating)
+    const rolePatch = await request(app)
+      .patch(`/api/tasks/${taskAId}/share/${userBId}`)
       .set("Authorization", `Bearer ${tokenA}`)
-      .send({ userId: userBId, role: "EDITOR" });
+      .send({ role: "EDITOR" });
+    expect(rolePatch.status).toBe(200);
+    expect(rolePatch.body.role).toBe("EDITOR");
 
     // EDITOR can update title, but NOT projectId
     const editorOk = await request(app)
@@ -245,11 +266,19 @@ describe("Projects, Tags, Collaboration, Attachments & Analytics", () => {
       });
     expect(uploaded.status).toBe(200);
 
-    // Download works for owner
+    // Download works for owner and sets Content-Disposition: attachment
     const downloaded = await request(app)
       .get(`/api/tasks/${taskAId}/attachment`)
       .set("Authorization", `Bearer ${tokenA}`);
     expect(downloaded.status).toBe(200);
+    expect(downloaded.headers["content-disposition"]).toContain("attachment");
+
+    // Raw filesystem path must NOT leak in API response
+    expect(uploaded.body.task.attachmentPath).toBeUndefined();
+    expect(uploaded.body.task.hasAttachment).toBe(true);
+    expect(uploaded.body.task.attachmentUrl).toBe(
+      `/api/tasks/${taskAId}/attachment`
+    );
 
     // Third user cannot download Alice's attachment
     const charlie = await request(app).post("/api/auth/register").send({
@@ -289,6 +318,191 @@ describe("Projects, Tags, Collaboration, Attachments & Analytics", () => {
     expect(firstRun).toBe(1);
     const secondRun = await checkDueDateReminders();
     expect(secondRun).toBe(0);
+  });
+
+  it("processes recurring tasks using calendar intervals", async () => {
+    const beforeCount = await prisma.task.count({
+      where: { title: "=SUM(1,1) Report Edited" },
+    });
+
+    await processRecurringTasks();
+    const afterFirstRun = await prisma.task.count({
+      where: { title: "=SUM(1,1) Report Edited" },
+    });
+    expect(afterFirstRun).toBe(beforeCount + 1);
+
+    // Subito dopo non deve rigenerare un'altra istanza
+    await processRecurringTasks();
+    const afterSecondRun = await prisma.task.count({
+      where: { title: "=SUM(1,1) Report Edited" },
+    });
+    expect(afterSecondRun).toBe(afterFirstRun);
+  });
+
+  it("streams real-time notifications over SSE", async () => {
+    const server = app.listen(0);
+    const address = server.address() as { port: number };
+
+    try {
+      const received = await new Promise<string>((resolve, reject) => {
+        let buffer = "";
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: address.port,
+            path: "/api/notifications/stream",
+            headers: { Authorization: `Bearer ${tokenB}` },
+          },
+          (res) => {
+            expect(res.headers["content-type"]).toContain("text/event-stream");
+            res.on("data", (chunk: Buffer) => {
+              buffer += chunk.toString("utf8");
+              if (buffer.includes("event: connected") && !buffer.includes("event: notification")) {
+                emitNotification(userBId, {
+                  id: "sse-test-1",
+                  userId: userBId,
+                  type: "TASK_UPDATED",
+                  message: "Live SSE test!",
+                  read: false,
+                  taskId: taskAId,
+                  createdAt: new Date(),
+                });
+              }
+              if (buffer.includes("Live SSE test!")) {
+                req.destroy();
+                resolve(buffer);
+              }
+            });
+          }
+        );
+        req.on("error", reject);
+        req.end();
+      });
+
+      expect(received).toContain("event: connected");
+      expect(received).toContain("event: notification");
+      expect(received).toContain("Live SSE test!");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("deletes user attachment files from disk on account deletion", async () => {
+    const tempUser = await request(app).post("/api/auth/register").send({
+      email: "file-cleanup@example.com",
+      password: "Password123!",
+    });
+    const tempTask = await request(app)
+      .post("/api/tasks")
+      .set("Authorization", `Bearer ${tempUser.body.accessToken}`)
+      .send({ title: "With file" });
+    const uploaded = await request(app)
+      .patch(`/api/tasks/${tempTask.body.id}/attachment`)
+      .set("Authorization", `Bearer ${tempUser.body.accessToken}`)
+      .attach("file", TINY_PNG, {
+        filename: "cleanup.png",
+        contentType: "image/png",
+      });
+    expect(uploaded.body.task.attachmentPath).toBeUndefined();
+    expect(uploaded.body.task.hasAttachment).toBe(true);
+
+    const dbTask = await prisma.task.findUnique({
+      where: { id: tempTask.body.id },
+      select: { attachmentPath: true },
+    });
+    const filePath = dbTask!.attachmentPath as string;
+    expect(fs.existsSync(filePath)).toBe(true);
+
+    const delAccount = await request(app)
+      .delete("/api/auth/me")
+      .set("Authorization", `Bearer ${tempUser.body.accessToken}`);
+    expect(delAccount.status).toBe(204);
+    expect(fs.existsSync(filePath)).toBe(false);
+  });
+
+  it("sorts tasks by real priority severity, inherits subtask owner, deletes subtask files, and removes recurrence atomically", async () => {
+    const owner = await request(app).post("/api/auth/register").send({
+      email: "prio-owner@example.com",
+      password: "Password123!",
+    });
+    const editor = await request(app).post("/api/auth/register").send({
+      email: "prio-editor@example.com",
+      password: "Password123!",
+    });
+    const ownerToken = owner.body.accessToken;
+    const editorToken = editor.body.accessToken;
+
+    const low = await request(app)
+      .post("/api/tasks")
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .send({ title: "Low", priority: "LOW" });
+    const high = await request(app)
+      .post("/api/tasks")
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .send({ title: "High", priority: "HIGH" });
+    await request(app)
+      .post("/api/tasks")
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .send({ title: "Med", priority: "MEDIUM" });
+
+    // Priority DESC must be HIGH, MEDIUM, LOW (not alphabetical MEDIUM, LOW, HIGH)
+    const sorted = await request(app)
+      .get("/api/tasks?sortBy=priority&order=desc")
+      .set("Authorization", `Bearer ${ownerToken}`);
+    expect(sorted.status).toBe(200);
+    expect(sorted.body.data.map((t: { priority: string }) => t.priority)).toEqual([
+      "HIGH",
+      "MEDIUM",
+      "LOW",
+    ]);
+
+    // Share parent task with EDITOR and let EDITOR create a subtask with an attachment
+    await request(app)
+      .post(`/api/tasks/${high.body.id}/share`)
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .send({ userId: editor.body.user.id, role: "EDITOR" });
+
+    const sub = await request(app)
+      .post(`/api/tasks/${high.body.id}/subtasks`)
+      .set("Authorization", `Bearer ${editorToken}`)
+      .send({ title: "Editor subtask" });
+    expect(sub.status).toBe(201);
+    expect(sub.body.userId).toBe(owner.body.user.id);
+
+    await request(app)
+      .patch(`/api/tasks/${sub.body.id}/attachment`)
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .attach("file", TINY_PNG, {
+        filename: "sub.png",
+        contentType: "image/png",
+      });
+    const subDb = await prisma.task.findUnique({
+      where: { id: sub.body.id },
+      select: { attachmentPath: true },
+    });
+    const subFilePath = subDb!.attachmentPath as string;
+    expect(fs.existsSync(subFilePath)).toBe(true);
+
+    // Recurrence delete must reset isRecurring atomically
+    await request(app)
+      .post(`/api/tasks/${low.body.id}/recurrence`)
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .send({ frequency: "DAILY" });
+    const delRec = await request(app)
+      .delete(`/api/tasks/${low.body.id}/recurrence`)
+      .set("Authorization", `Bearer ${ownerToken}`);
+    expect(delRec.status).toBe(204);
+    const lowAfter = await request(app)
+      .get(`/api/tasks/${low.body.id}`)
+      .set("Authorization", `Bearer ${ownerToken}`);
+    expect(lowAfter.body.isRecurring).toBe(false);
+
+    // Deleting parent task must also remove subtask attachment file from disk
+    const delParent = await request(app)
+      .delete(`/api/tasks/${high.body.id}`)
+      .set("Authorization", `Bearer ${ownerToken}`);
+    expect(delParent.status).toBe(204);
+    expect(fs.existsSync(subFilePath)).toBe(false);
   });
 
   it("handles 404 routes and malformed JSON cleanly", async () => {

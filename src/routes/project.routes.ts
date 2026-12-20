@@ -87,6 +87,44 @@ router.post(
 /**
  * @swagger
  * /api/projects/{id}:
+ *   get:
+ *     summary: Ottieni i dettagli di un progetto dell'utente
+ *     tags: [Projects]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema:
+ *           type: string
+ *     responses:
+ *       200:
+ *         description: Dettagli del progetto
+ *       404:
+ *         description: Progetto non trovato
+ */
+router.get("/:id", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = req.params.id as string;
+    const project = await prisma.project.findFirst({
+      where: { id, userId: req.user!.userId },
+      include: { _count: { select: { tasks: true } } },
+    });
+
+    if (!project) {
+      return res.status(404).json({ error: "Progetto non trovato" });
+    }
+
+    res.json(project);
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * @swagger
+ * /api/projects/{id}:
  *   patch:
  *     summary: Aggiorna un progetto
  *     tags: [Projects]
@@ -114,6 +152,8 @@ router.post(
  *     responses:
  *       200:
  *         description: Progetto aggiornato
+ *       400:
+ *         description: Nessun campo valido da aggiornare
  *       404:
  *         description: Progetto non trovato
  */
@@ -123,6 +163,9 @@ router.patch(
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const id = req.params.id as string;
+      if (Object.keys(req.body).length === 0) {
+        return res.status(400).json({ error: "No valid fields to update" });
+      }
       const updated = await prisma.project.updateMany({
         where: { id, userId: req.user!.userId },
         data: req.body,

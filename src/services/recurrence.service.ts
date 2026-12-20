@@ -31,25 +31,18 @@ export async function processRecurringTasks() {
 }
 
 /**
- * Determina se bisogna generare una nuova istanza
+ * Determina se bisogna generare una nuova istanza usando il calendario reale.
  */
 function shouldGenerateNewInstance(rule: RuleWithTask, now: Date): boolean {
   if (!rule.lastRun) return true;
 
-  const lastRun = new Date(rule.lastRun);
-  const diffMs = now.getTime() - lastRun.getTime();
-  const diffDays = diffMs / (1000 * 60 * 60 * 24);
+  const nextDueRun = calculateNextDate(
+    new Date(rule.lastRun),
+    rule.frequency,
+    rule.interval
+  );
 
-  switch (rule.frequency) {
-    case "DAILY":
-      return diffDays >= rule.interval;
-    case "WEEKLY":
-      return diffDays >= rule.interval * 7;
-    case "MONTHLY":
-      return diffDays >= rule.interval * 30;
-    case "YEARLY":
-      return diffDays >= rule.interval * 365;
-  }
+  return nextDueRun.getTime() <= now.getTime();
 }
 
 /**
