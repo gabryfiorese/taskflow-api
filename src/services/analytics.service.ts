@@ -1,5 +1,12 @@
 import { prisma } from "../lib/prisma";
 
+export interface RecentTaskActivity {
+  id: string;
+  title: string;
+  completed: boolean;
+  updatedAt: Date;
+}
+
 export interface UserStats {
   totalTasks: number;
   completedTasks: number;
@@ -9,7 +16,19 @@ export interface UserStats {
   overdueTasks: number;
   tasksByProject: { name: string; count: number }[];
   tasksByPriority: { priority: string; count: number }[];
-  recentActivity: any[]; // Ultimi 5 task modificati
+  recentActivity: RecentTaskActivity[];
+}
+
+/**
+ * Esegue l'escaping sicuro di una cella CSV e previene la CSV Formula Injection
+ * (prefissa con apostrofo i valori che iniziano con =, +, -, @, tab o CR).
+ */
+export function escapeCsvCell(value: unknown): string {
+  let str = value == null ? "" : String(value);
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  return `"${str.replace(/"/g, '""')}"`;
 }
 
 /**
@@ -18,7 +37,6 @@ export interface UserStats {
 export async function getUserStats(userId: string): Promise<UserStats> {
   const now = new Date();
 
-  // 1. Conteggi base
   const [total, completed, pending, highPriority, overdue] = await Promise.all([
     prisma.task.count({ where: { userId } }),
     prisma.task.count({ where: { userId, completed: true } }),
@@ -35,7 +53,6 @@ export async function getUserStats(userId: string): Promise<UserStats> {
 
   const completionRate = total > 0 ? Math.round((completed / total) * 100) : 0;
 
-  // 2. Task per Progetto
   const tasksByProject = await prisma.project.findMany({
     where: { userId },
     select: {
@@ -43,17 +60,15 @@ export async function getUserStats(userId: string): Promise<UserStats> {
       _count: { select: { tasks: true } },
     },
     orderBy: { tasks: { _count: "desc" } },
-    take: 5, // Top 5 progetti
+    take: 5,
   });
 
-  // 3. Task per Priorità (solo quelli non completati per vedere il carico attuale)
   const tasksByPriority = await prisma.task.groupBy({
     by: ["priority"],
     where: { userId, completed: false },
     _count: { priority: true },
   });
 
-  // 4. Attività Recente
   const recentActivity = await prisma.task.findMany({
     where: { userId },
     orderBy: { updatedAt: "desc" },
@@ -86,7 +101,7 @@ export async function getUserStats(userId: string): Promise<UserStats> {
 }
 
 /**
- * Esporta i task in formato CSV per il download
+ * Esporta i task in formato CSV per il download (con escaping completo)
  */
 export async function exportTasksToCSV(userId: string): Promise<string> {
   const tasks = await prisma.task.findMany({
@@ -95,21 +110,28 @@ export async function exportTasksToCSV(userId: string): Promise<string> {
     orderBy: { createdAt: "desc" },
   });
 
-  // Header CSV
-  let csv = "ID,Titolo,Descrizione,Stato,Priorità,Scadenza,Progetto,Tag,Creato\n";
+  const header =
+    "ID,Titolo,Descrizione,Stato,Priorità,Scadenza,Progetto,Tag,Creato\n";
 
-  // Righe CSV
-  tasks.forEach((task) => {
+  const rows = tasks.map((task) => {
     const status = task.completed ? "Completato" : "In corso";
     const projectName = task.project?.name || "";
     const tagNames = task.tags.map((t) => t.name).join("; ");
+    const dueDate = task.dueDate ? task.dueDate.toISOString() : "";
+    const createdAt = task.createdAt.toISOString();
 
-    // Escape per virgole nel testo
-    const title = `"${task.title.replace(/"/g, '""')}"`;
-    const desc = `"${(task.description || "").replace(/"/g, '""')}"`;
-
-    csv += `${task.id},${title},${desc},${status},${task.priority},${task.dueDate || ""},${projectName},${tagNames},${task.createdAt}\n`;
+    return [
+      escapeCsvCell(task.id),
+      escapeCsvCell(task.title),
+      escapeCsvCell(task.description ?? ""),
+      escapeCsvCell(status),
+      escapeCsvCell(task.priority),
+      escapeCsvCell(dueDate),
+      escapeCsvCell(projectName),
+      escapeCsvCell(tagNames),
+      escapeCsvCell(createdAt),
+    ].join(",");
   });
 
-  return csv;
+  return header + rows.join("\n") + (rows.length > 0 ? "\n" : "");
 }

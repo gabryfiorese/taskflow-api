@@ -8,17 +8,32 @@ datasource db {
 }
 
 model User {
-  id              String           @id @default(cuid())
-  email           String           @unique
-  password        String
-  name            String?
-  tasks           Task[]
-  projects        Project[]
-  sharedTasks     SharedTask[]     // Tasks condivisi con questo utente
-  comments        Comment[]
-  notifications   Notification[]
-  createdAt       DateTime         @default(now())
-  updatedAt       DateTime         @updatedAt
+  id            String         @id @default(cuid())
+  email         String         @unique
+  password      String
+  name          String?
+  tasks         Task[]
+  projects      Project[]
+  sharedTasks   SharedTask[]
+  comments      Comment[]
+  notifications Notification[]
+  tags          Tag[]
+  refreshTokens RefreshToken[]
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+}
+
+model RefreshToken {
+  id        String    @id @default(cuid())
+  tokenHash String    @unique
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
 }
 
 model Project {
@@ -27,19 +42,26 @@ model Project {
   description String?
   color       String?
   userId      String
-  user        User     @relation(fields: [userId], references: [id])
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   tasks       Task[]
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
+
+  @@index([userId])
 }
 
 model Tag {
   id        String   @id @default(cuid())
-  name      String   @unique
+  name      String
   color     String?
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
   tasks     Task[]
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  @@unique([userId, name])
+  @@index([userId])
 }
 
 model Task {
@@ -50,52 +72,55 @@ model Task {
   priority       Priority        @default(MEDIUM)
   dueDate        DateTime?
   attachmentPath String?
-  
-  // Nuovi campi per funzionalità smart
+
   isRecurring    Boolean         @default(false)
-  recurrenceRule RecurrenceRule? // Relazione one-to-one opzionale
-  
+  recurrenceRule RecurrenceRule?
+
   userId         String
-  user           User            @relation(fields: [userId], references: [id])
-  
+  user           User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+
   projectId      String?
-  project        Project?        @relation(fields: [projectId], references: [id])
-  
+  project        Project?        @relation(fields: [projectId], references: [id], onDelete: SetNull)
+
   tags           Tag[]
   sharedWith     SharedTask[]
   comments       Comment[]
-  subtasks       Task[]          @relation("Subtasks") // Self-relation: questo task ha subtask
-  parentTask     Task?           @relation("Subtasks", fields: [parentTaskId], references: [id])
+  subtasks       Task[]          @relation("Subtasks")
+  parentTask     Task?           @relation("Subtasks", fields: [parentTaskId], references: [id], onDelete: Cascade)
   parentTaskId   String?
-  
+
   createdAt      DateTime        @default(now())
   updatedAt      DateTime        @updatedAt
+
+  @@index([userId, completed])
+  @@index([userId, dueDate])
+  @@index([projectId])
+  @@index([parentTaskId])
 }
 
-// Modello per regole di ricorrenza
 model RecurrenceRule {
-  id           String              @id @default(cuid())
-  taskId       String              @unique
-  task         Task                @relation(fields: [taskId], references: [id], onDelete: Cascade)
-  frequency    RecurrenceFrequency
-  interval     Int                 @default(1)  // Ogni X giorni/settimane/mesi
-  endDate      DateTime?           // Quando smette di ripetersi (null = infinito)
-  lastRun      DateTime?           // Ultima volta che è stato generato un task ricorrente
-  createdAt    DateTime            @default(now())
-  updatedAt    DateTime            @updatedAt
+  id        String              @id @default(cuid())
+  taskId    String              @unique
+  task      Task                @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  frequency RecurrenceFrequency
+  interval  Int                 @default(1)
+  endDate   DateTime?
+  lastRun   DateTime?
+  createdAt DateTime            @default(now())
+  updatedAt DateTime            @updatedAt
 }
 
-// Tabella pivot per condivisione task
 model SharedTask {
   id        String   @id @default(cuid())
   taskId    String
   task      Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
   userId    String
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  role      String   @default("VIEWER") // VIEWER o EDITOR
+  role      String   @default("VIEWER")
   createdAt DateTime @default(now())
-  
-  @@unique([taskId, userId]) // Un utente può essere aggiunto una sola volta per task
+
+  @@unique([taskId, userId])
+  @@index([userId])
 }
 
 model Comment {
@@ -104,20 +129,24 @@ model Comment {
   taskId    String
   task      Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
   userId    String
-  user      User     @relation(fields: [userId], references: [id])
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  @@index([taskId])
 }
 
 model Notification {
   id        String           @id @default(cuid())
   userId    String
-  user      User             @relation(fields: [userId], references: [id])
+  user      User             @relation(fields: [userId], references: [id], onDelete: Cascade)
   type      NotificationType
   message   String
   read      Boolean          @default(false)
-  taskId    String?          // Opzionale: link al task correlato
+  taskId    String?
   createdAt DateTime         @default(now())
+
+  @@index([userId, read])
 }
 
 enum Priority {

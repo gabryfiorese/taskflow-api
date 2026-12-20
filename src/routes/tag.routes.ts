@@ -12,7 +12,7 @@ router.use(authenticate);
  * @swagger
  * /api/tags:
  *   get:
- *     summary: Lista tutti i tag
+ *     summary: Lista tutti i tag dell'utente autenticato
  *     tags: [Tags]
  *     security:
  *       - bearerAuth: []
@@ -23,6 +23,7 @@ router.use(authenticate);
 router.get("/", async (req: Request, res: Response, next: NextFunction) => {
   try {
     const tags = await prisma.tag.findMany({
+      where: { userId: req.user!.userId },
       include: { _count: { select: { tasks: true } } },
       orderBy: { name: "asc" },
     });
@@ -55,8 +56,8 @@ router.get("/", async (req: Request, res: Response, next: NextFunction) => {
  *     responses:
  *       201:
  *         description: Tag creato
- *       400:
- *         description: Nome già esistente o dati invalidi
+ *       409:
+ *         description: Tag già esistente per questo utente
  */
 router.post(
   "/",
@@ -64,14 +65,11 @@ router.post(
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const tag = await prisma.tag.create({
-        data: req.body,
+        data: { ...req.body, userId: req.user!.userId },
       });
-      logger.info({ tagId: tag.id }, "Tag creato");
+      logger.info({ tagId: tag.id, userId: req.user!.userId }, "Tag creato");
       res.status(201).json(tag);
-    } catch (err: any) {
-      if (err.code === "P2002") {
-        return res.status(400).json({ error: "Tag già esistente" });
-      }
+    } catch (err) {
       next(err);
     }
   }
@@ -81,7 +79,7 @@ router.post(
  * @swagger
  * /api/tags/{id}:
  *   patch:
- *     summary: Aggiorna un tag
+ *     summary: Aggiorna un tag dell'utente
  *     tags: [Tags]
  *     security:
  *       - bearerAuth: []
@@ -114,15 +112,19 @@ router.patch(
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const id = req.params.id as string;
-      const updated = await prisma.tag.update({
-        where: { id },
+      if (Object.keys(req.body).length === 0) {
+        return res.status(400).json({ error: "No valid fields to update" });
+      }
+      const result = await prisma.tag.updateMany({
+        where: { id, userId: req.user!.userId },
         data: req.body,
       });
-      res.json(updated);
-    } catch (err: any) {
-      if (err.code === "P2025") {
+      if (result.count === 0) {
         return res.status(404).json({ error: "Tag non trovato" });
       }
+      const updated = await prisma.tag.findUnique({ where: { id } });
+      res.json(updated);
+    } catch (err) {
       next(err);
     }
   }
@@ -132,7 +134,7 @@ router.patch(
  * @swagger
  * /api/tags/{id}:
  *   delete:
- *     summary: Elimina un tag
+ *     summary: Elimina un tag dell'utente
  *     tags: [Tags]
  *     security:
  *       - bearerAuth: []
@@ -153,18 +155,17 @@ router.delete(
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const id = req.params.id as string;
-      await prisma.tag.delete({
-        where: { id },
+      const deleted = await prisma.tag.deleteMany({
+        where: { id, userId: req.user!.userId },
       });
-      res.status(204).end();
-    } catch (err: any) {
-      if (err.code === "P2025") {
+      if (deleted.count === 0) {
         return res.status(404).json({ error: "Tag non trovato" });
       }
+      res.status(204).end();
+    } catch (err) {
       next(err);
     }
   }
 );
 
 export default router;
-

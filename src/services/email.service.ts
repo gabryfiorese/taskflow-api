@@ -11,7 +11,7 @@ interface EmailOptions {
  * Servizio email simulato per sviluppo
  * In produzione, sostituire con Nodemailer + SendGrid/AWS SES
  */
-export async function sendEmail({ to, subject, text, html }: EmailOptions) {
+export async function sendEmail({ to, subject, text, html: _html }: EmailOptions) {
   // Simulazione delay di rete
   await new Promise((resolve) => setTimeout(resolve, 500));
 
