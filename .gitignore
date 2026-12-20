@@ -9,7 +9,13 @@ dist/
 
 # Database locale SQLite generato da Prisma durante lo sviluppo
 *.db
+*.db-journal
+*.db-shm
+*.db-wal
 prisma/dev.db
+
+# File caricati dagli utenti
+uploads/
 
 # File temporanei o di copertura test
 coverage/

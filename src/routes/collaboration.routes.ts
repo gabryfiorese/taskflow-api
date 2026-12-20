@@ -1,6 +1,7 @@
 import express, { Request, Response, NextFunction } from "express";
 import { prisma } from "../lib/prisma";
 import { logger } from "../lib/logger";
+import { emitNotification } from "../lib/events";
 import { authenticate } from "../middleware/auth.middleware";
 import { validate } from "../middleware/validate";
 import {
@@ -47,6 +48,8 @@ router.use(authenticate);
  *         description: Task condiviso con successo
  *       404:
  *         description: Task o utente non trovato
+ *       409:
+ *         description: Task già condiviso con questo utente
  */
 router.post(
   "/:taskId/share",
@@ -57,7 +60,6 @@ router.post(
       const { userId, role } = req.body;
       const currentUserId = req.user!.userId;
 
-      // Verifica che il task esista e appartenga all'utente corrente
       const task = await prisma.task.findUnique({
         where: { id: taskId, userId: currentUserId },
       });
@@ -68,43 +70,38 @@ router.post(
           .json({ error: "Task non trovato o non hai i permessi" });
       }
 
-      // Verifica che l'utente destinatario esista
       const targetUser = await prisma.user.findUnique({
         where: { id: userId },
+        select: { id: true },
       });
 
       if (!targetUser) {
         return res.status(404).json({ error: "Utente non trovato" });
       }
 
-      // Non puoi condividere un task con te stesso
       if (userId === currentUserId) {
         return res
           .status(400)
           .json({ error: "Non puoi condividere un task con te stesso" });
       }
 
-      // Crea la condivisione
       const sharedTask = await prisma.sharedTask.create({
-        data: {
-          taskId,
-          userId,
-          role,
-        },
+        data: { taskId, userId, role },
         include: {
           user: { select: { id: true, name: true, email: true } },
         },
       });
 
-      // Crea notifica per l'utente destinatario
-      await prisma.notification.create({
+      const senderLabel = req.user?.name || req.user?.email || "Qualcuno";
+      const notification = await prisma.notification.create({
         data: {
           userId,
           type: "TASK_SHARED",
-          message: `${req.user?.name || "Qualcuno"} ha condiviso il task "${task.title}" con te`,
+          message: `${senderLabel} ha condiviso il task "${task.title}" con te`,
           taskId,
         },
       });
+      emitNotification(userId, notification);
 
       logger.info(
         { taskId, sharedWith: userId, role, by: currentUserId },
@@ -112,12 +109,7 @@ router.post(
       );
 
       res.status(201).json(sharedTask);
-    } catch (err: any) {
-      if (err.code === "P2002") {
-        return res
-          .status(400)
-          .json({ error: "Task già condiviso con questo utente" });
-      }
+    } catch (err) {
       next(err);
     }
   }
@@ -146,6 +138,21 @@ router.get(
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const taskId = req.params.taskId as string;
+      const userId = req.user!.userId;
+
+      const task = await prisma.task.findFirst({
+        where: {
+          id: taskId,
+          OR: [{ userId }, { sharedWith: { some: { userId } } }],
+        },
+        select: { id: true },
+      });
+
+      if (!task) {
+        return res
+          .status(404)
+          .json({ error: "Task non trovato o non hai accesso" });
+      }
 
       const shares = await prisma.sharedTask.findMany({
         where: { taskId },
@@ -194,7 +201,6 @@ router.delete(
       const userId = req.params.userId as string;
       const currentUserId = req.user!.userId;
 
-      // Solo il proprietario del task può rimuovere condivisioni
       const task = await prisma.task.findUnique({
         where: { id: taskId, userId: currentUserId },
       });
@@ -207,18 +213,12 @@ router.delete(
 
       await prisma.sharedTask.delete({
         where: {
-          taskId_userId: {
-            taskId,
-            userId,
-          },
+          taskId_userId: { taskId, userId },
         },
       });
 
       res.status(204).end();
-    } catch (err: any) {
-      if (err.code === "P2025") {
-        return res.status(404).json({ error: "Condivisione non trovata" });
-      }
+    } catch (err) {
       next(err);
     }
   }
@@ -251,6 +251,21 @@ router.get(
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const taskId = req.params.taskId as string;
+      const userId = req.user!.userId;
+
+      const task = await prisma.task.findFirst({
+        where: {
+          id: taskId,
+          OR: [{ userId }, { sharedWith: { some: { userId } } }],
+        },
+        select: { id: true },
+      });
+
+      if (!task) {
+        return res
+          .status(404)
+          .json({ error: "Task non trovato o non hai accesso" });
+      }
 
       const comments = await prisma.comment.findMany({
         where: { taskId },
@@ -306,7 +321,6 @@ router.post(
       const { content } = req.body;
       const currentUserId = req.user!.userId;
 
-      // Verifica che il task esista e che l'utente abbia accesso
       const task = await prisma.task.findFirst({
         where: {
           id: taskId,
@@ -323,36 +337,37 @@ router.post(
           .json({ error: "Task non trovato o non hai accesso" });
       }
 
-      // Crea il commento
       const comment = await prisma.comment.create({
-        data: {
-          content,
-          taskId,
-          userId: currentUserId,
-        },
+        data: { content, taskId, userId: currentUserId },
         include: {
           user: { select: { id: true, name: true, email: true } },
         },
       });
 
-      // Crea notifiche per gli altri utenti coinvolti nel task
-      const involvedUsers = await prisma.sharedTask.findMany({
+      // Notifica sia il proprietario sia gli altri collaboratori (escluso l'autore del commento)
+      const involvedShares = await prisma.sharedTask.findMany({
         where: { taskId },
         select: { userId: true },
       });
 
-      const notificationPromises = involvedUsers
-        .filter((share) => share.userId !== currentUserId)
-        .map((share) =>
-          prisma.notification.create({
-            data: {
-              userId: share.userId,
-              type: "COMMENT_ADDED",
-              message: `${req.user?.name || "Qualcuno"} ha commentato il task "${task.title}"`,
-              taskId,
-            },
-          })
-        );
+      const recipientIds = new Set<string>([
+        task.userId,
+        ...involvedShares.map((s) => s.userId),
+      ]);
+      recipientIds.delete(currentUserId);
+
+      const senderLabel = req.user?.name || req.user?.email || "Qualcuno";
+      const notificationPromises = Array.from(recipientIds).map(async (uid) => {
+        const notification = await prisma.notification.create({
+          data: {
+            userId: uid,
+            type: "COMMENT_ADDED",
+            message: `${senderLabel} ha commentato il task "${task.title}"`,
+            taskId,
+          },
+        });
+        emitNotification(uid, notification);
+      });
 
       await Promise.all(notificationPromises);
 
@@ -401,8 +416,8 @@ router.delete(
       const commentId = req.params.commentId as string;
       const currentUserId = req.user!.userId;
 
-      const comment = await prisma.comment.findUnique({
-        where: { id: commentId },
+      const comment = await prisma.comment.findFirst({
+        where: { id: commentId, taskId },
       });
 
       if (!comment || comment.userId !== currentUserId) {
@@ -411,115 +426,8 @@ router.delete(
           .json({ error: "Commento non trovato o non hai i permessi" });
       }
 
-      await prisma.comment.delete({
-        where: { id: commentId },
-      });
-
+      await prisma.comment.delete({ where: { id: commentId } });
       res.status(204).end();
-    } catch (err: any) {
-      if (err.code === "P2025") {
-        return res.status(404).json({ error: "Commento non trovato" });
-      }
-      next(err);
-    }
-  }
-);
-
-// ==========================================
-// NOTIFICHE
-// ==========================================
-
-/**
- * @swagger
- * /api/notifications:
- *   get:
- *     summary: Lista tutte le notifiche dell'utente
- *     tags: [Notifications]
- *     security:
- *       - bearerAuth: []
- *     responses:
- *       200:
- *         description: Array di notifiche
- */
-router.get(
-  "/notifications",
-  async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const notifications = await prisma.notification.findMany({
-        where: { userId: req.user!.userId },
-        orderBy: { createdAt: "desc" },
-      });
-
-      res.json(notifications);
-    } catch (err) {
-      next(err);
-    }
-  }
-);
-
-/**
- * @swagger
- * /api/notifications/{id}/read:
- *   patch:
- *     summary: Segna una notifica come letta
- *     tags: [Notifications]
- *     security:
- *       - bearerAuth: []
- *     parameters:
- *       - in: path
- *         name: id
- *         required: true
- *         schema:
- *           type: string
- *     responses:
- *       200:
- *         description: Notifica aggiornata
- *       404:
- *         description: Notifica non trovata
- */
-router.patch(
-  "/notifications/:id/read",
-  async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const id = req.params.id as string;
-
-      const notification = await prisma.notification.update({
-        where: { id, userId: req.user!.userId },
-        data: { read: true },
-      });
-
-      res.json(notification);
-    } catch (err: any) {
-      if (err.code === "P2025") {
-        return res.status(404).json({ error: "Notifica non trovata" });
-      }
-      next(err);
-    }
-  }
-);
-
-/**
- * @swagger
- * /api/notifications/read-all:
- *   patch:
- *     summary: Segna tutte le notifiche come lette
- *     tags: [Notifications]
- *     security:
- *       - bearerAuth: []
- *     responses:
- *       200:
- *         description: Tutte le notifiche segnate come lette
- */
-router.patch(
-  "/notifications/read-all",
-  async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      await prisma.notification.updateMany({
-        where: { userId: req.user!.userId, read: false },
-        data: { read: true },
-      });
-
-      res.json({ message: "Tutte le notifiche segnate come lette" });
     } catch (err) {
       next(err);
     }
